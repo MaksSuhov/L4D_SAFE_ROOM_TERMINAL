@@ -11,15 +11,18 @@ import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
+from pydantic import BaseModel, ValidationError
 from qdrant_client import models
 
 from app.domain import Character, LoreChunk, RefreshSession, User, normalise_email
-from app.exceptions import EmailAlreadyRegisteredError
+from app.exceptions import AIServiceError, EmailAlreadyRegisteredError
 from app.interfaces import ExpandedQuery, RetrievedChunk
 from app.schemas import EmbeddedLoreChunk, LoreChunkCreate
 from app.taxonomy import LoreTopic, SourceType, UserRole
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
 
 EMBEDDING_SIZE = 4
 """Заглушкам не важна настоящая ширина вектора эмбеддинга."""
@@ -272,6 +275,7 @@ class FakeAIClient:
         stream_fragments: Sequence[str] | None = None,
         stream_sequences: Sequence[Sequence[str]] | None = None,
         completion: str = "{}",
+        completions: Sequence[str] | None = None,
         stream_errors: Sequence[Exception] | None = None,
     ) -> None:
         self._answer = answer
@@ -280,6 +284,7 @@ class FakeAIClient:
             [list(chunk) for chunk in stream_sequences] if stream_sequences is not None else None
         )
         self._completion = completion
+        self._completions = list(completions) if completions is not None else None
         self._stream_errors = list(stream_errors or ())
         self.embedded_texts: list[str] = []
         self.embedding_calls: list[list[str]] = []
@@ -337,14 +342,54 @@ class FakeAIClient:
         user_message: str,
         *,
         temperature: float = 0.0,
+        max_tokens: int | None = None,
     ) -> str:
         self.completion_calls.append(
             {
                 "system_prompt": system_prompt,
                 "user_message": user_message,
                 "temperature": temperature,
+                "max_tokens": max_tokens,
             }
         )
+        return self._next_completion()
+
+    async def complete_structured(
+        self,
+        system_prompt: str,
+        user_message: str,
+        schema: type[ModelT],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ModelT:
+        """Отдать заранее заданный JSON, проверенный той же схемой, что у адаптера.
+
+        Двойник не подменяет проверку: испорченный ответ здесь падает так же, как
+        у настоящего клиента, иначе тесты судьи проверяли бы только собственную
+        снисходительность.
+        """
+        self.completion_calls.append(
+            {
+                "system_prompt": system_prompt,
+                "user_message": user_message,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "schema": schema,
+            }
+        )
+        reply = self._next_completion()
+        try:
+            return schema.model_validate_json(reply)
+        except ValidationError as error:
+            raise AIServiceError(
+                f"Structured reply did not match {schema.__name__}: {error}"
+            ) from error
+
+    def _next_completion(self) -> str:
+        """Вернуть следующий ответ из очереди или общий ответ по умолчанию."""
+        if self._completions:
+            return self._completions.pop(0)
         return self._completion
 
     def _record_generation(
@@ -374,18 +419,6 @@ class FakeQueryExpander:
     async def expand(self, question: str) -> ExpandedQuery:
         self.questions.append(question)
         return ExpandedQuery(original=question, hypotheticals=self._hypotheticals)
-
-
-class FakeSimilarity:
-    """Близость ответа и эталона, заданная числом: без модели эмбеддингов."""
-
-    def __init__(self, value: float = 0.0) -> None:
-        self._value = value
-        self.calls: list[tuple[str, str]] = []
-
-    async def similarity(self, reference: str, answer: str) -> float:
-        self.calls.append((reference, answer))
-        return self._value
 
 
 class FakeClock:

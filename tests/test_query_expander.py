@@ -27,6 +27,7 @@ class FailingAIClient(FakeAIClient):
         user_message: str,
         *,
         temperature: float = 0.0,
+        max_tokens: int | None = None,
     ) -> str:
         raise AIServiceError("provider is down")
 

@@ -3,6 +3,7 @@
 Запуск из корня проекта (нужны поднятый Qdrant, наполненный архив и AI_API_KEY)::
 
     make eval
+    make eval-gate                       # плюс проверка порогов из baseline.json
     .venv/bin/python -m scripts.evaluate --dataset data/eval/questions.jsonl --limit 5
 
 Скрипт собирает те же зависимости, что и HTTP-слой (``build_rag_service``), поэтому
@@ -27,11 +28,12 @@ from app.dependencies import (
     build_sparse_encoder,
 )
 from app.evaluation import (
+    Baseline,
     CaseEvaluator,
-    EmbeddingSimilarity,
     EvaluationReport,
     EvaluationService,
     LLMJudge,
+    load_baseline,
     load_cases,
 )
 from app.exceptions import AIServiceError, EvaluationError
@@ -62,6 +64,12 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="оценить только первые N кейсов; 0 — все",
     )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="файл с порогами метрик; прогон ниже порога завершается ненулевым кодом",
+    )
     return parser.parse_args()
 
 
@@ -76,6 +84,19 @@ async def evaluate(*, dataset: Path, limit: int) -> tuple[EvaluationReport, dict
         raise EvaluationError(f"Dataset is empty: {dataset}")
 
     client = OpenAIClient(settings)
+    judge_model = settings.eval_judge_model.strip() or settings.chat_model
+    judge_client = client
+    if judge_model != settings.chat_model:
+        # Отдельный клиент, а не отдельная настройка внутри одного: судья обязан
+        # уметь быть моделью другого семейства, а генератор — остаться прежним.
+        judge_client = OpenAIClient(settings.model_copy(update={"chat_model": judge_model}))
+    else:
+        logger.warning(
+            "The judge is the generator's own model (%s): scores are biased towards "
+            "its own answers. Set EVAL_JUDGE_MODEL to a model of another family.",
+            judge_model,
+        )
+
     vector_store = VectorStore(settings)
     tracer = build_tracer(settings)
     try:
@@ -91,8 +112,7 @@ async def evaluate(*, dataset: Path, limit: int) -> tuple[EvaluationReport, dict
         evaluator = CaseEvaluator(
             context_builder=rag_service,
             model=client,
-            judge=LLMJudge(client),
-            similarity=EmbeddingSimilarity(client),
+            judge=LLMJudge(judge_client, max_tokens=settings.eval_judge_max_tokens),
             attempts=settings.eval_attempts,
             temperature=settings.eval_temperature,
         )
@@ -103,11 +123,15 @@ async def evaluate(*, dataset: Path, limit: int) -> tuple[EvaluationReport, dict
         tracer.flush()
         tracer.shutdown()
         await vector_store.close()
+        if judge_client is not client:
+            await judge_client.aclose()
         await client.aclose()
 
     config: dict[str, object] = {
         "dataset": str(dataset),
         "model": settings.chat_model,
+        "judge_model": judge_model,
+        "judge_max_tokens": settings.eval_judge_max_tokens,
         "embedding_model": settings.embedding_model,
         "temperature": settings.eval_temperature,
         "attempts": settings.eval_attempts,
@@ -132,8 +156,13 @@ def write_report(path: Path, report: EvaluationReport, config: dict[str, object]
 
 
 def run(arguments: argparse.Namespace) -> int:
-    """Синхронная обёртка: прогнать, напечатать отчёт, записать JSON."""
+    """Синхронная обёртка: прогнать, напечатать отчёт, записать JSON, сверить порог."""
+    baseline: Baseline | None = None
     try:
+        if arguments.baseline is not None:
+            # Порог читается до прогона: испорченный файл должен остановить стенд,
+            # а не выясниться после сорока оплаченных вопросов.
+            baseline = load_baseline(arguments.baseline)
         report, config = asyncio.run(
             evaluate(dataset=arguments.dataset, limit=arguments.limit)
         )
@@ -146,12 +175,24 @@ def run(arguments: argparse.Namespace) -> int:
         write_report(arguments.output, report, config)
         logger.info("Report written to %s", arguments.output)
 
-    # Ненулевой код возврата при сбоях: молча отдать неполный отчёт как успешный
-    # прогон — это ровно та ошибка, из-за которой сбойный кейс раньше выглядел
-    # отличным ответом.
+    # Отчёт пишется всегда, а код возврата говорит всю правду сразу: кейс без
+    # ответа, кейс без вердикта судьи и просевшая метрика — разные причины, но
+    # ни одна из них не должна пройти как успешный прогон. Сбой судьи не отменяет
+    # детерминированные метрики, поэтому пороги проверяются и при нём: иначе
+    # прогон скрыл бы и то, что судья не ответил, и то, что поиск просел.
+    problems: list[str] = []
     if report.failed_count:
-        logger.error("%d case(s) produced no answer; see the report", report.failed_count)
+        problems.append(f"{report.failed_count} case(s) produced no answer")
+    if report.judge_failed_count:
+        problems.append(f"{report.judge_failed_count} case(s) got no judge verdict")
+    if baseline is not None:
+        problems.extend(violation.render() for violation in baseline.check(report))
+    for problem in problems:
+        logger.error("%s", problem)
+    if problems:
         return 1
+    if baseline is not None:
+        logger.info("Baseline gate passed")
     return 0
 
 

@@ -3,18 +3,16 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 
-from app.evaluation.domain import CaseFailure, CaseResult, EvalCase, Timing
+from app.evaluation.domain import CaseFailure, CaseResult, EvalCase, JudgeScore, Timing
 from app.evaluation.interfaces import (
     ClockProtocol,
     ContextBuilderProtocol,
     JudgeProtocol,
-    SimilarityProtocol,
     StreamingChatProtocol,
 )
 from app.evaluation.latency import MonotonicClock, measure_stream
-from app.evaluation.metrics import source_overlap, text_overlap
+from app.evaluation.metrics import fact_coverage, refused, retrieval_score
 from app.evaluation.report import EvaluationReport
-from app.evaluation.similarity import NullSimilarity
 from app.exceptions import AIServiceError, EvaluationError
 from app.interfaces import PreparedChat
 
@@ -30,7 +28,6 @@ class CaseEvaluator:
         context_builder: ContextBuilderProtocol,
         model: StreamingChatProtocol,
         judge: JudgeProtocol,
-        similarity: SimilarityProtocol | None = None,
         clock: ClockProtocol | None = None,
         attempts: int = 1,
         temperature: float | None = None,
@@ -40,41 +37,67 @@ class CaseEvaluator:
         self._context_builder = context_builder
         self._model = model
         self._judge = judge
-        self._similarity = similarity or NullSimilarity()
         self._clock = clock or MonotonicClock()
         self._attempts = attempts
         self._temperature = temperature
 
     async def evaluate(self, case: EvalCase) -> CaseResult:
-        """Прогнать один вопрос через терминал и оценить получившийся ответ."""
+        """Прогнать один вопрос через терминал и оценить получившийся ответ.
+
+        Детерминированные метрики считаются до судьи. Сбой судьи — это
+        отсутствие баллов, а не отсутствие ответа: терять из-за него факты,
+        поиск и отказ по настоящему ответу значило бы выбрасывать исправные
+        измерения вместе со сломанным.
+        """
         prepared = await self._context_builder.build_chat_context(
             case.character_id, case.question
         )
 
         answer, timing = await self._generate(case, prepared)
 
-        score = await self._judge.evaluate(
-            question=case.question,
-            answer=answer,
-            reference=case.reference_answer,
-            context=prepared.context,
+        facts = fact_coverage(answer, case.required_facts)
+        retrieval = retrieval_score(
+            case.expected_articles,
+            [source.title for source in prepared.sources],
         )
+        score, judge_error = await self._judge_safely(case, prepared, answer)
 
         return CaseResult(
             case=case,
             answer=answer,
             timing=timing,
             judge=score,
-            lexical_overlap=text_overlap(case.reference_answer, answer),
-            semantic_similarity=await self._similarity.similarity(
-                case.reference_answer, answer
-            ),
-            source_overlap=source_overlap(
-                case.expected_sources,
-                [source.title for source in prepared.sources],
-            ),
+            facts=facts,
+            retrieval=retrieval,
+            refused=refused(answer),
             sources=tuple(source.title for source in prepared.sources),
+            judge_error=judge_error,
         )
+
+    async def _judge_safely(
+        self,
+        case: EvalCase,
+        prepared: PreparedChat,
+        answer: str,
+    ) -> tuple[JudgeScore, str | None]:
+        """Спросить судью, не роняя кейс из-за сбоя измерительного прибора.
+
+        Модель может оборвать JSON по потолку токенов или не ответить вовсе.
+        Тогда баллы остаются прочерком с причиной, а остальные метрики кейса —
+        настоящими. Сбой виден в отчёте отдельным счётчиком, поэтому молча
+        проглотить его прогон не может.
+        """
+        try:
+            score = await self._judge.evaluate(
+                question=case.question,
+                answer=answer,
+                reference=case.reference_answer,
+                context=prepared.context,
+            )
+        except (AIServiceError, EvaluationError) as error:
+            logger.warning("Judge failed for case %r: %s", case.question, error)
+            return JudgeScore.unjudged(), str(error)
+        return score, None
 
     async def _generate(self, case: EvalCase, prepared: PreparedChat) -> tuple[str, Timing]:
         """Получить ответ, повторяя попытку после пустой выдачи или сбоя.

@@ -10,11 +10,21 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import Settings
 from app.exceptions import AIServiceError
 from app.services import OpenAIClient
 from tests.provider_server import ProviderServer
+
+
+class Verdict(BaseModel):
+    """Схема для проверки структурного вывода в тестах адаптера."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    score: int = Field(ge=1, le=5)
+    note: str
 
 
 def build_client(server: ProviderServer, **overrides: Any) -> OpenAIClient:
@@ -176,4 +186,109 @@ class TestStreaming:
                 pass
 
             assert server.chat_requests()[-1]["payload"]["temperature"] == 0.0
+            await client.aclose()
+
+
+class TestStructuredCompletion:
+    async def test_sends_the_schema_as_a_strict_response_format(self) -> None:
+        """Проверить, что схема уходит провайдеру, а не только проверяет ответ.
+
+        ``strict`` требует обязательных полей и запрета лишних — поэтому схема
+        и ограничивает генерацию, вместо того чтобы ловить прозу после неё.
+        """
+        with ProviderServer(chat_replies=['{"score": 4, "note": "ок"}']) as server:
+            client = build_client(server)
+
+            verdict = await client.complete_structured("s", "q", Verdict)
+
+            assert verdict == Verdict(score=4, note="ок")
+            response_format = server.chat_requests()[-1]["payload"]["response_format"]
+            assert response_format["type"] == "json_schema"
+            assert response_format["json_schema"]["name"] == "Verdict"
+            assert response_format["json_schema"]["strict"] is True
+            schema = response_format["json_schema"]["schema"]
+            assert schema["properties"]["score"]["minimum"] == 1
+            assert schema["properties"]["score"]["maximum"] == 5
+            assert schema["additionalProperties"] is False
+            await client.aclose()
+
+    async def test_a_reply_that_breaks_the_schema_is_an_error(self) -> None:
+        """Проверить, что шлюз, проигнорировавший схему, не проходит молча."""
+        with ProviderServer(chat_replies=['{"score": "нет", "note": "ок"}']) as server:
+            client = build_client(server)
+
+            with pytest.raises(AIServiceError, match="Verdict"):
+                await client.complete_structured("s", "q", Verdict)
+            await client.aclose()
+
+    async def test_prose_around_the_object_is_an_error(self) -> None:
+        """Проверить, что вырезать объект из прозы больше некому и не нужно."""
+        with ProviderServer(chat_replies=['Вот разбор:\n{"score": 4, "note": "ок"}']) as server:
+            client = build_client(server)
+
+            with pytest.raises(AIServiceError, match="Verdict"):
+                await client.complete_structured("s", "q", Verdict)
+            await client.aclose()
+
+    async def test_a_structured_call_can_raise_its_own_budget(self) -> None:
+        with ProviderServer(chat_replies=['{"score": 4, "note": "ок"}']) as server:
+            client = build_client(server)
+
+            await client.complete_structured("s", "q", Verdict, max_tokens=1500)
+
+            assert server.chat_requests()[-1]["payload"]["max_tokens"] == 1500
+            await client.aclose()
+
+    async def test_an_empty_message_is_an_error(self) -> None:
+        with ProviderServer(chat_replies=[""]) as server:
+            client = build_client(server)
+
+            with pytest.raises(AIServiceError, match="empty message"):
+                await client.complete_structured("s", "q", Verdict)
+            await client.aclose()
+
+
+class TestProviderQuirks:
+    async def test_qwen_gets_the_thinking_switch(self) -> None:
+        """Проверить, что Qwen получает переменную шаблона, отключающую рассуждения."""
+        with ProviderServer(stream_replies=["ок"]) as server:
+            client = build_client(server, chat_model="qwen/qwen3.7-flash")
+
+            async for _ in client.stream_response("s", "c", "q"):
+                pass
+
+            payload = server.chat_requests()[-1]["payload"]
+            assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+            await client.aclose()
+
+    async def test_a_single_completion_can_raise_its_own_budget(self) -> None:
+        """Проверить, что судья просит свой потолок, а не потолок чата."""
+        with ProviderServer(chat_replies=['{"ok": true}']) as server:
+            client = build_client(server)
+
+            await client.complete("s", "q", max_tokens=1500)
+
+            assert server.chat_requests()[-1]["payload"]["max_tokens"] == 1500
+            await client.aclose()
+
+    async def test_a_completion_without_an_override_keeps_the_chat_budget(self) -> None:
+        with ProviderServer(chat_replies=['{"ok": true}']) as server:
+            client = build_client(server)
+
+            await client.complete("s", "q")
+
+            assert server.chat_requests()[-1]["payload"]["max_tokens"] == 32
+            await client.aclose()
+
+    async def test_other_families_do_not_get_the_qwen_switch(self) -> None:
+        """Проверить, что чужой модели не уходит поле, которого она не знает.
+
+        Строгие OpenAI-совместимые шлюзы отвечают на него 400, поэтому судья из
+        другого семейства должен обходиться без Qwen-переменной.
+        """
+        with ProviderServer(chat_replies=['{"ok": true}']) as server:
+            client = build_client(server, chat_model="anthropic/claude-haiku-5.5")
+
+            assert await client.complete("s", "q") == '{"ok": true}'
+            assert "chat_template_kwargs" not in server.chat_requests()[-1]["payload"]
             await client.aclose()

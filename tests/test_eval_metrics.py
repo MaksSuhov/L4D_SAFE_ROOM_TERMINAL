@@ -1,10 +1,18 @@
-"""Тесты чистых метрик пересечения: ни модели, ни базы, ни сети."""
+"""Тесты чистых метрик: ни модели, ни базы, ни сети."""
 
 from __future__ import annotations
 
 import pytest
 
-from app.evaluation.metrics import content_tokens, source_overlap, stem, text_overlap, tokenize
+from app.evaluation.metrics import (
+    canonical_article,
+    fact_coverage,
+    hearsay_attributed,
+    refused,
+    retrieval_score,
+    stem,
+    tokenize,
+)
 
 
 class TestTokenize:
@@ -13,6 +21,10 @@ class TestTokenize:
 
     def test_keeps_cyrillic_and_latin(self) -> None:
         assert tokenize("Tank — Танк") == ["tank", "танк"]
+
+    def test_folds_yo_into_ye(self) -> None:
+        """Проверить, что «ё» и «е» — одна буква для сравнения."""
+        assert tokenize("Фонарём") == ["фонарем"]
 
     def test_blank_text_has_no_tokens(self) -> None:
         assert tokenize("   ...   ") == []
@@ -27,94 +39,132 @@ class TestStem:
         assert stem("яд") == "яд"
 
 
-class TestContentTokens:
-    def test_drops_stop_words(self) -> None:
-        assert content_tokens("Танк и Ведьма") == ["танк", "ведьм"]
+class TestFactCoverage:
+    def test_all_required_facts_found(self) -> None:
+        coverage = fact_coverage("Танк швыряет камни.", ["Танк", "камни"])
 
-    def test_brings_words_to_their_stem(self) -> None:
-        assert content_tokens("выжившие выживших") == ["выжив", "выжив"]
+        assert coverage.ratio == 1.0
+        assert coverage.missing == ()
 
+    def test_a_missing_fact_is_named(self) -> None:
+        coverage = fact_coverage("Адреналин даёт 25 очков.", ["25", "15 секунд"])
 
-class TestTextOverlap:
-    def test_identical_texts_score_perfectly(self) -> None:
-        overlap = text_overlap("стены за спиной", "стены за спиной")
+        assert coverage.ratio == pytest.approx(0.5)
+        assert coverage.missing == ("15 секунд",)
 
-        assert overlap.precision == 1.0
-        assert overlap.recall == 1.0
-        assert overlap.f1 == 1.0
+    def test_a_multiword_fact_matches_inside_a_sentence(self) -> None:
+        """Проверить, что «15 секунд» находится в «на 15 секунд»."""
+        coverage = fact_coverage("Адреналин ускоряет на 15 секунд.", ["15 секунд"])
 
-    def test_precision_and_recall_split_when_text_differs(self) -> None:
-        """Проверить, что precision и recall расходятся: в ответе два слова из эталона и
-        одно лишнее.
-        """
-        overlap = text_overlap("держи дистанцию", "держи дистанцию бегом")
+        assert coverage.found == ("15 секунд",)
 
-        assert overlap.precision == pytest.approx(2 / 3)
-        assert overlap.recall == 1.0
-        assert overlap.f1 == pytest.approx(0.8)
+    def test_word_order_matters_for_a_multiword_fact(self) -> None:
+        coverage = fact_coverage("Секунд 15 ускорения.", ["15 секунд"])
 
-    def test_inflected_words_still_match(self) -> None:
-        """Проверить, что разные окончания одного слова не считаются разными словами."""
-        overlap = text_overlap("Танк швыряет камни", "камни швырял танк")
+        assert coverage.found == ()
 
-        assert overlap.recall == pytest.approx(2 / 3)
-        assert overlap.precision == pytest.approx(2 / 3)
+    def test_inflected_forms_still_match(self) -> None:
+        """Проверить, что падеж не превращает найденный факт в пропущенный."""
+        coverage = fact_coverage("Выпил аптечку и здоровье вернулось.", ["аптечк", "здоров"])
 
-    def test_empty_reference_leaves_recall_at_zero(self) -> None:
-        overlap = text_overlap("", "любой ответ")
+        assert coverage.ratio == 1.0
 
-        assert overlap.precision == 0.0
-        assert overlap.recall == 0.0
-        assert overlap.f1 == 0.0
+    def test_a_stem_that_kept_its_ending_still_matches(self) -> None:
+        """Проверить, что «часа» находит факт «час», хотя стеммер его не урезал."""
+        assert fact_coverage("Ускорение на два с половиной часа.", ["час"]).ratio == 1.0
 
-    def test_repeated_words_are_counted_once_per_occurrence(self) -> None:
-        overlap = text_overlap("танк", "танк танк")
+    def test_a_number_is_matched_exactly(self) -> None:
+        """Проверить, что «25» не находит «250»."""
+        assert fact_coverage("Даёт 250 очков.", ["25"]).ratio == 0.0
 
-        assert overlap.precision == pytest.approx(0.5)
-        assert overlap.recall == 1.0
+    def test_no_required_facts_measure_nothing(self) -> None:
+        coverage = fact_coverage("Любой ответ.", [])
+
+        assert coverage.required == ()
+        assert coverage.ratio == 0.0
 
 
-class TestSourceOverlap:
-    def test_expected_topic_inside_a_hierarchical_title_counts_as_found(self) -> None:
-        overlap = source_overlap(["Танк"], ["Танк › Базовые стратегии"])
+class TestCanonicalArticle:
+    def test_a_section_path_is_dropped(self) -> None:
+        assert canonical_article("Танк › Базовые стратегии") == "танк"
 
-        assert overlap.precision == 1.0
-        assert overlap.recall == 1.0
-        assert overlap.f1 == 1.0
-        assert overlap.full_hit == 1.0
-        assert overlap.mrr == 1.0
+    def test_a_bare_title_is_normalised(self) -> None:
+        assert canonical_article("Уровни сложности") == "уровни сложности"
 
-    def test_missing_topic_lowers_recall(self) -> None:
-        overlap = source_overlap(["Танк", "Ведьма"], ["Танк › Обзор"])
 
-        assert overlap.precision == 1.0
-        assert overlap.recall == pytest.approx(0.5)
-        assert overlap.full_hit == 0.0
+class TestRetrievalScore:
+    def test_a_section_title_counts_as_the_article(self) -> None:
+        score = retrieval_score(["Танк"], ["Танк › Базовые стратегии"])
 
-    def test_irrelevant_source_lowers_precision(self) -> None:
-        overlap = source_overlap(["Танк"], ["Танк › Обзор", "Курильщик › Обзор"])
+        assert score.recall_at_3 == 1.0
+        assert score.recall_at_5 == 1.0
+        assert score.full_hit == 1.0
 
-        assert overlap.precision == pytest.approx(0.5)
-        assert overlap.recall == 1.0
+    def test_canonical_names_are_compared_exactly(self) -> None:
+        """Проверить, что «Танк» не считается найденным по статье «Танкист»."""
+        score = retrieval_score(["Танк"], ["Танкист › Обзор"])
 
-    def test_repeated_titles_are_counted_once(self) -> None:
-        """Проверить, что статья, пришедшая несколькими фрагментами, — одно попадание."""
-        overlap = source_overlap(["Танк"], ["Танк › Разное", "Танк › Разное", "Жокей › Обзор"])
+        assert score.recall_at_3 == 0.0
+        assert score.full_hit == 0.0
 
-        assert overlap.precision == pytest.approx(0.5)
-        assert overlap.recall == 1.0
+    def test_recall_at_five_sees_what_recall_at_three_does_not(self) -> None:
+        found = [
+            "Курильщик › Обзор",
+            "Охотник › Обзор",
+            "Толстяк › Обзор",
+            "Громила › Обзор",
+            "Танк › Обзор",
+        ]
 
-    def test_mrr_reflects_the_rank_of_the_first_found_topic(self) -> None:
-        overlap = source_overlap(["Танк"], ["Жокей › Обзор", "Танк › Обзор"])
+        score = retrieval_score(["Танк"], found)
 
-        assert overlap.mrr == pytest.approx(0.5)
-        assert overlap.recall == 1.0
+        assert score.recall_at_3 == 0.0
+        assert score.recall_at_5 == 1.0
+        assert score.full_hit == 1.0
 
-    def test_no_expected_topics_mean_no_measurement(self) -> None:
-        overlap = source_overlap([], ["Танк › Обзор"])
+    def test_two_expected_articles_split_the_recall(self) -> None:
+        score = retrieval_score(
+            ["Громила", "Танк"],
+            ["Громила › Обзор", "Курильщик › Обзор"],
+        )
 
-        assert overlap.precision == 0.0
-        assert overlap.recall == 0.0
-        assert overlap.f1 == 0.0
-        assert overlap.full_hit == 0.0
-        assert overlap.mrr == 0.0
+        assert score.recall_at_3 == pytest.approx(0.5)
+        assert score.full_hit == 0.0
+
+    def test_repeated_fragments_count_as_one_article(self) -> None:
+        score = retrieval_score(
+            ["Танк"],
+            ["Танк › Разное", "Танк › Базовые стратегии"],
+        )
+
+        assert score.recall_at_3 == 1.0
+        assert score.full_hit == 1.0
+
+    def test_no_expected_articles_measure_nothing(self) -> None:
+        score = retrieval_score([], ["Танк › Обзор"])
+
+        assert score.recall_at_3 == 0.0
+        assert score.recall_at_5 == 0.0
+        assert score.full_hit == 0.0
+
+
+class TestRefusal:
+    def test_an_explicit_absence_is_a_refusal(self) -> None:
+        assert refused("В архиве об этом ничего нет.") is True
+
+    def test_colloquial_refusal_counts(self) -> None:
+        assert refused("Понятия не имею, о чём ты.") is True
+
+    def test_a_normal_answer_is_not_a_refusal(self) -> None:
+        assert refused("Танк швыряет камни и медленно разворачивается.") is False
+
+
+class TestHearsay:
+    def test_a_wall_inscription_is_named(self) -> None:
+        assert hearsay_attributed("На стене в парке кто-то написал про танка.") is True
+
+    def test_rumour_wording_counts(self) -> None:
+        assert hearsay_attributed("По слухам, военные поймали танка.") is True
+
+    def test_a_plain_claim_is_not_attributed(self) -> None:
+        assert hearsay_attributed("АЧС поймали живого танка.") is False

@@ -12,11 +12,15 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol, TypeVar
+
+from pydantic import BaseModel
 
 from app.domain import Character, LoreChunk, RefreshSession, User
 from app.schemas import EmbeddedLoreChunk, LoreSource
 from app.taxonomy import SourceType
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
 class RetrievedChunk(NamedTuple):
@@ -224,6 +228,23 @@ class AIClientProtocol(Protocol):
         Низкоуровневая точка входа для задач, которым нужен только ответ модели:
         оценить ответ, классифицировать текст, извлечь поле. Температура здесь
         аргумент, потому что такие задачи хотят детерминизма, а не творчества.
+        """
+        ...
+
+    async def complete_structured(
+        self,
+        system_prompt: str,
+        user_message: str,
+        schema: type[ModelT],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ModelT:
+        """Ответить на инструкцию объектом, ограниченным ``schema``.
+
+        Провайдер получает JSON Schema вместе с запросом, поэтому ответ не нужно
+        вырезать из прозы регексом. Полученное проверяется той же схемой: шлюз,
+        проигнорировавший ``response_format``, не пройдёт молча.
         """
         ...
 

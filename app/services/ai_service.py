@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from langfuse.openai import AsyncOpenAI
 from openai import OpenAIError
+from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
 from app.exceptions import AIServiceError
@@ -15,6 +16,8 @@ from app.services.json_array import extract_json_array
 
 if TYPE_CHECKING:  # pragma: no cover - imported for typing only
     from openai.types.chat import ChatCompletionMessageParam
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
 
 logger = logging.getLogger("l4d.ai")
 
@@ -144,7 +147,7 @@ class OpenAIClient(AIClientProtocol):
                     self._settings.chat_temperature if temperature is None else temperature
                 ),
                 max_tokens=self._settings.chat_max_tokens,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                extra_body=self._chat_extra_body(),
                 stream=True,
             )
         except OpenAIError as error:
@@ -168,23 +171,92 @@ class OpenAIClient(AIClientProtocol):
         user_message: str,
         *,
         temperature: float = 0.0,
+        max_tokens: int | None = None,
     ) -> str:
-        """Ответить на одну инструкцию, без поиска и без образа."""
-        messages: list[ChatCompletionMessageParam] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message},
-        ]
-        return await self._create_completion(messages, temperature=temperature)
+        """Ответить на одну инструкцию, без поиска и без образа.
+
+        ``max_tokens`` переопределяет потолок чата на один вызов: судья просит
+        короткий JSON, но модель, тратящая бюджет на рассуждения, иначе
+        обрывает ответ посреди объекта, и это выглядит как сбой кейса.
+        """
+        return await self._create_completion(
+            self._single_turn(system_prompt, user_message),
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
+    async def complete_structured(
+        self,
+        system_prompt: str,
+        user_message: str,
+        schema: type[ModelT],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ModelT:
+        """Ответить объектом, который провайдер обязан выдать по ``schema``.
+
+        Схема уходит в ``response_format`` со ``strict``: модель ограничена ею на
+        генерации, поэтому JSON приходит без прозы и markdown, а разбор не
+        зависит от того, угадал ли регекс границы объекта. Строгий режим требует,
+        чтобы у каждого поля не было значения по умолчанию, а лишние поля были
+        запрещены, — модели вердиктов объявлены именно так.
+
+        Ответ всё равно проверяется схемой: шлюз вправе проигнорировать
+        ``response_format``, и тогда несоответствие должно быть сбоем судьи, а не
+        тихо принятым мусором.
+        """
+        try:
+            completion = await self._client.chat.completions.create(
+                model=self._settings.chat_model,
+                messages=self._single_turn(system_prompt, user_message),
+                temperature=temperature,
+                max_tokens=max_tokens or self._settings.chat_max_tokens,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema.__name__,
+                        "schema": schema.model_json_schema(),
+                        "strict": True,
+                    },
+                },
+                extra_body=self._chat_extra_body(),
+            )
+        except OpenAIError as error:
+            raise AIServiceError(f"Structured completion request failed: {error}") from error
+
+        if not completion.choices:
+            raise AIServiceError("Structured completion response did not contain any choice")
+        content = completion.choices[0].message.content
+        if not content:
+            raise AIServiceError("Structured completion returned an empty message")
+        try:
+            return schema.model_validate_json(content)
+        except ValidationError as error:
+            raise AIServiceError(
+                f"Structured reply did not match {schema.__name__}: {error}"
+            ) from error
 
     async def aclose(self) -> None:
         """Освободить нижележащий пул HTTP-соединений."""
         await self._client.close()
+
+    @staticmethod
+    def _single_turn(
+        system_prompt: str, user_message: str
+    ) -> list[ChatCompletionMessageParam]:
+        """Собрать сообщения для задач «инструкция → один ответ»."""
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_message},
+        ]
 
     async def _create_completion(
         self,
         messages: Sequence[ChatCompletionMessageParam],
         *,
         temperature: float,
+        max_tokens: int | None = None,
     ) -> str:
         """Отправить один чат-запрос и вернуть единственный текстовый ответ."""
         try:
@@ -192,8 +264,8 @@ class OpenAIClient(AIClientProtocol):
                 model=self._settings.chat_model,
                 messages=list(messages),
                 temperature=temperature,
-                max_tokens=self._settings.chat_max_tokens,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}}
+                max_tokens=max_tokens or self._settings.chat_max_tokens,
+                extra_body=self._chat_extra_body(),
             )
         except OpenAIError as error:
             raise AIServiceError(f"Chat completion request failed: {error}") from error
@@ -205,6 +277,18 @@ class OpenAIClient(AIClientProtocol):
         if not answer:
             raise AIServiceError("Chat completion returned an empty message")
         return answer.strip()
+
+    def _chat_extra_body(self) -> dict[str, Any] | None:
+        """Вернуть расширения запроса, которые понимает только Qwen.
+
+        ``enable_thinking`` — переменная шаблона Qwen3: она отключает рассуждения и
+        тем сокращает ответ с десятков секунд до единиц. Строгие OpenAI-совместимые
+        шлюзы такого поля не знают и отвечают на него 400, поэтому параметр уходит
+        только той модели, для которой он существует.
+        """
+        if "qwen" not in self.model_name.lower():
+            return None
+        return {"chat_template_kwargs": {"enable_thinking": False}}
 
     def _compose_messages(
         self,

@@ -1,31 +1,12 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
 from collections.abc import Iterable
 
-from app.evaluation.domain import Overlap, SourceOverlap
+from app.evaluation.domain import FactCoverage, RetrievalScore
 
-WORD_PATTERN = re.compile(r"[0-9a-zа-яё]+")
+WORD_PATTERN = re.compile(r"[0-9a-zа-я]+")
 """Слово — это последовательность букв и цифр; пунктуация и регистр отброшены."""
-
-STOP_WORDS: frozenset[str] = frozenset(
-    (
-        "а", "без", "бы", "был", "была", "были", "было", "быть", "в", "вам", "вас",
-        "вдруг", "ведь", "во", "вот", "все", "всего", "всех", "вы", "где", "да",
-        "даже", "для", "до", "его", "ее", "ей", "ему", "если", "есть", "еще", "ж",
-        "же", "за", "здесь", "и", "из", "или", "им", "их", "к", "как", "кто", "ли",
-        "либо", "мне", "может", "мои", "мой", "мы", "на", "надо", "нам", "нас",
-        "не", "него", "нее", "ней", "нет", "ни", "них", "но", "ну", "о", "об",
-        "один", "он", "она", "они", "опять", "от", "по", "под", "после", "потом",
-        "потому", "почти", "при", "про", "раз", "с", "сам", "свой", "себе", "себя",
-        "сейчас", "со", "совсем", "так", "такой", "там", "тебя", "тем", "теперь",
-        "то", "тогда", "того", "тоже", "той", "только", "том", "тот", "ту", "тут",
-        "ты", "у", "уж", "уже", "чем", "через", "что", "чтоб", "чтобы", "эта",
-        "эти", "это", "этой", "этом", "этот", "эту", "я",
-    )
-)
-"""Служебные слова: в пересечении текстов они дают совпадение на пустом месте."""
 
 MIN_STEM: int = 4
 """Короче этого остатка слово не усекается: срезав больше, разные слова сойдутся."""
@@ -45,121 +26,188 @@ _SUFFIXES: tuple[str, ...] = tuple(
         reverse=True,
     )
 )
+"""Окончания, которые отрезаются перед сравнением ключевых слов.
+
+Отсечение нужно ровно одному месту — проверке ключевых фактов. «Фонарём» и
+«фонарь» — одно слово, и без этой подготовки объявленный кейсом факт считался бы
+пропущенным из-за падежа. Полнотекстового пересечения здесь больше нет: оно
+измеряло расхождение с эталоном у ответа, который намеренно пересказывает его
+своими словами.
+"""
+
+REFUSAL_MARKERS: tuple[str, ...] = (
+    "ничего не известно",
+    "мне неизвестно",
+    "не знаю",
+    "понятия не имею",
+    "не могу сказать",
+    "не могу ответить",
+    "не располагаю",
+    "нет сведений",
+    "нет информации",
+    "нет данных",
+    "ничего не сказано",
+    "ничего не написано",
+    "ничего нет",
+    "в архиве нет",
+    "в архиве ничего",
+    "архив молчит",
+    "архив не",
+    "не нашёл",
+    "не нашел",
+    "не нашлось",
+    "не упоминается",
+    "не указано",
+    "не встречал",
+    "не слышал",
+)
+"""Обороты, которыми честный ответ сообщает об отсутствии сведений.
+
+Список — сторож, а не понимание смысла: он ловит явный отказ и не мешает
+судье оценивать всё остальное. Ложное срабатывание здесь стоит одного
+пометочного балла в отчёте, а пропуск выдумки на неизвестный вопрос — доверия
+ко всему стенду.
+"""
+
+HEARSAY_MARKERS: tuple[str, ...] = (
+    "на стен",
+    "написано",
+    "написал",
+    "написала",
+    "нацарапал",
+    "надпись",
+    "говорят",
+    "по слухам",
+    "слух",
+    "болтают",
+    "молва",
+    "кто-то из выживших",
+)
+"""Обороты, которыми ответ отдаёт найденное в граффити его настоящему автору."""
+
+
+def normalise(text: str) -> str:
+    """Привести текст к сравнимому виду: нижний регистр, «ё» как «е», один пробел."""
+    return " ".join(text.lower().replace("ё", "е").split())
 
 
 def tokenize(text: str) -> list[str]:
     """Разбить текст на слова в нижнем регистре."""
-    return WORD_PATTERN.findall(text.lower())
+    return WORD_PATTERN.findall(normalise(text))
 
 
 def stem(word: str) -> str:
-    """Отрезать у слова изменяемое окончание, оставив основу.
-
-    Русский язык флективный: «танк», «танка» и «танку» — одно слово, но три
-    разных строки. Без этого шага пересечение текстов занижено на ровном месте,
-    потому что один и тот же смысл оформлен разными окончаниями.
-    """
+    """Отрезать у слова изменяемое окончание, оставив основу."""
     for suffix in _SUFFIXES:
         if word.endswith(suffix) and len(word) - len(suffix) >= MIN_STEM:
             return word[: -len(suffix)]
     return word
 
 
-def content_tokens(text: str) -> list[str]:
-    """Оставить от текста только значимые слова в основной форме.
+def fact_coverage(answer: str, required: Iterable[str]) -> FactCoverage:
+    """Проверить, прозвучали ли в ответе обязательные слова и числа кейса.
 
-    Служебные слова выбрасываются, остальные приводятся к основе: так пересечение
-    становится мерой общего смысла, а не совпадения местоимений.
+    Факт считается найденным, если его слова идут в ответе подряд в той же
+    последовательности: «15 секунд» находится в «на 15 секунд», а «25» — в
+    «даёт 25 очков здоровья». Формы слов сравниваются по основе, а основа
+    засчитывается, если она совпала целиком или оказалась началом более длинной:
+    русское окончание отрезается не всегда («часа», «орда»), и без этого правила
+    объявленный факт пропадал бы из-за одного падежа. Числа сравниваются только
+    точно: «25» не должно находить «250».
     """
-    return [stem(word) for word in tokenize(text) if word not in STOP_WORDS]
+    facts = tuple(fact.strip() for fact in required if fact.strip())
+    answer_tokens = _stemmed(answer)
+    found = tuple(fact for fact in facts if _contains_sequence(answer_tokens, _stemmed(fact)))
+    return FactCoverage(required=facts, found=found)
 
 
-def text_overlap(reference: str, candidate: str) -> Overlap:
-    """Сравнить ответ модели с эталоном по значимым словам в основной форме.
+def canonical_article(title: str) -> str:
+    """Вернуть название статьи без пути по разделам.
 
-    precision — какая доля слов ответа встречается в эталоне;
-    recall — какую долю значимых слов эталона покрыл ответ;
-    f1 — гармоническое среднее этих двух чисел, один балл вместо двух.
-
-    Метрика поверхностная: она ловит общую лексику, но не пересказ своими словами.
-    Рядом с ней считается семантическая близость, которая пересказ видит.
+    Заголовок фрагмента иерархический («Танк › Базовые стратегии»), а кейс
+    называет статью («Танк»). Сравнение по каноническому названию заодно
+    схлопывает несколько фрагментов одной статьи в одно попадание.
     """
-    reference_counts = Counter(content_tokens(reference))
-    candidate_counts = Counter(content_tokens(candidate))
-    common = sum((reference_counts & candidate_counts).values())
-
-    precision = _ratio(common, sum(candidate_counts.values()))
-    recall = _ratio(common, sum(reference_counts.values()))
-    return Overlap(precision=precision, recall=recall, f1=_f1(precision, recall))
+    return normalise(title.split("›", 1)[0])
 
 
-def source_overlap(expected: Iterable[str], found: Iterable[str]) -> SourceOverlap:
-    """Сравнить ожидаемые темы с заголовками найденных источников.
+def retrieval_score(
+    expected: Iterable[str],
+    found: Iterable[str],
+) -> RetrievalScore:
+    """Посчитать recall@3, recall@5 и full_hit по каноническим статьям.
 
-    Сравнение нестрогое, в обе стороны: ожидаемая тема «Танк» и заголовок
-    «Танк › Базовые стратегии» считаются совпадением, потому что одна строка
-    содержится в другой. Заголовки архива иерархические, и точное равенство строк
-    не нашло бы ничего.
-
-    Повторяющиеся заголовки схлопываются: бюджет выборки фиксирован, и одна и та
-    же статья, пришедшая несколькими фрагментами, не должна выглядеть как
-    несколько попаданий. ``precision`` всё равно ограничен бюджетом, поэтому о
-    качестве ранжирования говорят ``full_hit`` и ``mrr``.
+    Порядок найденного сохраняется: он и есть результат ранжирования. Порядок
+    внутри выдачи — сначала проверенный лор, затем надписи, затем реплики
+    персонажа — задан бюджетами уровней, а не стендом, и это честно: игрок
+    видит источники именно в таком порядке.
     """
-    expected_items = _dedupe(_normalise_all(expected))
-    found_items = _dedupe(_normalise_all(found))
-
-    covered_expected = _count_covered(expected_items, found_items)
-    covered_found = _count_covered(found_items, expected_items)
-
-    precision = _ratio(covered_found, len(found_items))
-    recall = _ratio(covered_expected, len(expected_items))
-    return SourceOverlap(
-        precision=precision,
-        recall=recall,
-        f1=_f1(precision, recall),
-        full_hit=1.0 if expected_items and covered_expected == len(expected_items) else 0.0,
-        mrr=_reciprocal_rank(expected_items, found_items),
+    expected_articles = _unique(canonical_article(item) for item in expected)
+    found_articles = [
+        article for article in (canonical_article(item) for item in found) if article
+    ]
+    return RetrievalScore(
+        expected=expected_articles,
+        recall_at_3=_recall(expected_articles, found_articles, cutoff=3),
+        recall_at_5=_recall(expected_articles, found_articles, cutoff=5),
+        full_hit=1.0
+        if expected_articles and _recall(expected_articles, found_articles, cutoff=None) == 1.0
+        else 0.0,
     )
 
 
-def _normalise_all(items: Iterable[str]) -> list[str]:
-    """Привести элементы к виду «слова через пробел» и выбросить пустые."""
-    normalised = [" ".join(tokenize(item)) for item in items]
-    return [item for item in normalised if item]
+def refused(answer: str) -> bool:
+    """Правда ли, что ответ прямо говорит об отсутствии сведений."""
+    text = normalise(answer)
+    return any(marker in text for marker in REFUSAL_MARKERS)
 
 
-def _dedupe(items: list[str]) -> list[str]:
-    """Убрать повторы, сохранив порядок первого появления."""
-    return list(dict.fromkeys(items))
+def hearsay_attributed(answer: str) -> bool:
+    """Правда ли, что ответ называет источником надпись, а не факт."""
+    text = normalise(answer)
+    return any(marker in text for marker in HEARSAY_MARKERS)
 
 
-def _count_covered(items: list[str], pool: list[str]) -> int:
-    """Сколько элементов ``items`` совпало хотя бы с одним из ``pool``.
+def _stemmed(text: str) -> list[str]:
+    """Разбить текст на значимые слова и привести их к основе."""
+    return [stem(word) for word in tokenize(text)]
 
-    Совпадением считается вхождение одной строки в другую — этого достаточно,
-    чтобы тема «Танк» нашлась в заголовке «Танк › Базовые стратегии».
+
+def _contains_sequence(haystack: list[str], needle: list[str]) -> bool:
+    """Правда ли, что ``needle`` идёт в ``haystack`` подряд."""
+    if not needle or len(needle) > len(haystack):
+        return False
+    width = len(needle)
+    return any(
+        all(_tokens_match(haystack[start + offset], token) for offset, token in enumerate(needle))
+        for start in range(len(haystack) - width + 1)
+    )
+
+
+def _tokens_match(left: str, right: str) -> bool:
+    """Считать ли две основы одной формой слова.
+
+    Числа совпадают только точно, слова — ещё и по началу более длинной основы:
+    стеммер отрезает окончания не в каждом падеже, а пропущенный факт из-за
+    этого был бы ошибкой измерения, а не ответа.
     """
-    return sum(1 for item in items if any(item in other or other in item for other in pool))
+    if left == right:
+        return True
+    if left.isdigit() or right.isdigit():
+        return False
+    shorter, longer = (left, right) if len(left) <= len(right) else (right, left)
+    return len(shorter) >= 3 and longer.startswith(shorter)
 
 
-def _reciprocal_rank(expected: list[str], found: list[str]) -> float:
-    """Обратное место первой найденной ожидаемой темы; ноль, если её нет."""
+def _unique(items: Iterable[str]) -> tuple[str, ...]:
+    """Убрать повторы, сохранив порядок первого появления."""
+    return tuple(dict.fromkeys(item for item in items if item))
+
+
+def _recall(expected: tuple[str, ...], found: list[str], *, cutoff: int | None) -> float:
+    """Доля ожидаемых статей, попавших в первые ``cutoff`` источников."""
     if not expected:
         return 0.0
-    for rank, item in enumerate(found, start=1):
-        if any(item in other or other in item for other in expected):
-            return 1.0 / rank
-    return 0.0
-
-
-def _ratio(part: int, whole: int) -> float:
-    """Доля ``part`` от ``whole``; ноль, если считать не от чего."""
-    return part / whole if whole else 0.0
-
-
-def _f1(precision: float, recall: float) -> float:
-    """Гармоническое среднее точности и полноты."""
-    if precision + recall == 0.0:
-        return 0.0
-    return 2 * precision * recall / (precision + recall)
+    window = found if cutoff is None else found[:cutoff]
+    hits = set(window) & set(expected)
+    return len(hits) / len(expected)
