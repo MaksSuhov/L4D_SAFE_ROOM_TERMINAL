@@ -12,7 +12,7 @@ FRONTEND := frontend
 
 .PHONY: help install install-python install-frontend vectors vectors-down seed seed-reset \
 	reingest import-lore-csv corpus-refresh corpus-translate assets user dev dev-backend \
-	dev-frontend test lint typecheck eval check build clean
+	dev-frontend test coverage lint typecheck eval eval-gate eval-calibrate check build clean
 
 help: ## Показать доступные команды
 	@printf '\nSafe-Room Terminal\n\n'
@@ -73,8 +73,18 @@ dev-frontend: ## Запустить только фронтенд
 test: ## Прогнать тесты бэкенда
 	$(PYTHON) -m pytest
 
+coverage: ## Прогнать тесты с покрытием и упасть ниже 90% (app, scripts, seed)
+	$(PYTHON) -m pytest --cov=app --cov=scripts --cov=seed \
+		--cov-report=term-missing --cov-fail-under=90
+
 eval: ## Оценить качество ответов LLM-судьёй (нужны поднятый Qdrant, корпус и AI_API_KEY)
 	$(PYTHON) -m scripts.evaluate
+
+eval-gate: ## Прогнать стенд и упасть, если метрика ниже порога из data/eval/baseline.json
+	$(PYTHON) -m scripts.evaluate --baseline data/eval/baseline.json
+
+eval-calibrate: ## Сверить судью с вручную размеченными ответами (без генерации и поиска)
+	$(PYTHON) -m scripts.calibrate_judge
 
 lint: ## Проверить код линтером ruff
 	$(PYTHON) -m ruff check .

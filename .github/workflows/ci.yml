@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    # Deterministic part: no provider key, no Docker, no network beyond pip.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Lint
+        run: python -m ruff check .
+      - name: Typecheck
+        run: python -m mypy
+      - name: Tests
+        run: >-
+          python -m pytest
+          --cov=app --cov=scripts --cov=seed
+          --cov-report=term-missing --cov-fail-under=90
+
+  stand:
+    # The quality gate: it needs a vector store, a seeded archive and a provider
+    # key, so it runs only when dispatched by hand with the repository secrets
+    # configured. The threshold lives in data/eval/baseline.json.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    services:
+      qdrant:
+        # Keep the image within one minor of the qdrant-client in requirements.txt.
+        image: qdrant/qdrant:v1.20.0
+        ports:
+          - 6333:6333
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Wait for Qdrant
+        run: |
+          for _ in $(seq 1 30); do
+            curl -fsS http://localhost:6333/healthz && exit 0
+            sleep 2
+          done
+          echo "Qdrant did not become healthy" >&2
+          exit 1
+      - name: Evaluate against the baseline
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+          CHAT_MODEL: ${{ vars.CHAT_MODEL }}
+          EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL }}
+          EVAL_JUDGE_MODEL: ${{ vars.EVAL_JUDGE_MODEL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AI_API_KEY:-}" ]; then
+            echo "::error::AI_API_KEY secret is not configured"
+            exit 1
+          fi
+          # Empty repository variables must stay unset: an empty AI_BASE_URL would
+          # be passed to the provider SDK instead of falling back to OpenAI.
+          [ -n "${AI_BASE_URL:-}" ] || unset AI_BASE_URL
+          [ -n "${CHAT_MODEL:-}" ] || unset CHAT_MODEL
+          [ -n "${EMBEDDING_MODEL:-}" ] || unset EMBEDDING_MODEL
+          [ -n "${EVAL_JUDGE_MODEL:-}" ] || unset EVAL_JUDGE_MODEL
+          python seed.py
+          python -m scripts.evaluate --baseline data/eval/baseline.json
